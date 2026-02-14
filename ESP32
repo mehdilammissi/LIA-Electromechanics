@@ -1,0 +1,149 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <OneWire.h>
+#include <DallasTemperature.h>
+
+/* ---------- WIFI ---------- */
+const char* ssid = "Fermenter";
+const char* password = "12345678";
+WebServer server(80);
+
+/* ---------- DS18B20 ---------- */
+#define ONE_WIRE_BUS 4
+OneWire oneWire(ONE_WIRE_BUS);
+DallasTemperature sensors(&oneWire);
+
+/* ---------- RELAY ---------- */
+#define RELAY_PIN 18
+
+/* ---------- FSM ---------- */
+enum State {IDLE, HEATING, AWAIT_STARTER, FERMENTING, STOPPED};
+State state = IDLE;
+
+/* ---------- TEMPERATURE ---------- */
+float temperature = 0;
+float scaldTemp = 80;
+float fermentTemp = 42;
+float hysteresis = 1.0;
+
+/* ---------- RELAY PROTECTION ---------- */
+unsigned long lastSwitch = 0;
+const unsigned long minInterval = 10000; // 10s
+bool relayState = false;
+
+/* ---------- HTML PAGE ---------- */
+String page(){
+  String html = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Fermenter</title>
+<style>
+body{font-family:Arial;text-align:center;}
+button{width:120px;height:50px;font-size:18px;margin:5px;}
+</style>
+<script>
+setInterval(()=>{
+fetch('/data').then(r=>r.json()).then(d=>{
+document.getElementById("temp").innerHTML=d.temp+" C";
+document.getElementById("state").innerHTML=d.state;
+});
+},1000);
+</script>
+</head>
+<body>
+<h1>Fermentation Controller</h1>
+<h2>Temperature: <span id="temp">--</span></h2>
+<h2>State: <span id="state">--</span></h2>
+<button onclick="fetch('/start')">Start</button>
+<button onclick="fetch('/next')">Next</button>
+<button onclick="fetch('/stop')">Stop</button>
+</body>
+</html>
+)rawliteral";
+  return html;
+}
+
+/* ---------- HELPERS ---------- */
+String stateName(){
+  switch(state){
+    case IDLE: return "Idle";
+    case HEATING: return "Heating";
+    case AWAIT_STARTER: return "Add Starter";
+    case FERMENTING: return "Fermenting";
+    case STOPPED: return "Stopped";
+  }
+  return "";
+}
+
+void setRelay(bool on){
+  if(millis() - lastSwitch < minInterval) return;
+  relayState = on;
+  digitalWrite(RELAY_PIN, on);
+  lastSwitch = millis();
+}
+
+/* ---------- CONTROL ---------- */
+void controlProcess(){
+
+  if(state == HEATING){
+    if(temperature < scaldTemp)
+      setRelay(true);
+    else{
+      setRelay(false);
+      state = AWAIT_STARTER;
+    }
+  }
+
+  if(state == FERMENTING){
+    float low = fermentTemp - hysteresis;
+    float high = fermentTemp + hysteresis;
+
+    if(temperature <= low) setRelay(true);
+    if(temperature >= high) setRelay(false);
+  }
+
+  if(state == IDLE || state == STOPPED || state == AWAIT_STARTER)
+    setRelay(false);
+}
+
+/* ---------- ROUTES ---------- */
+void handleRoot(){ server.send(200,"text/html",page()); }
+
+void handleData(){
+  String json="{\"temp\":"+String(temperature)+",\"state\":\""+stateName()+"\"}";
+  server.send(200,"application/json",json);
+}
+
+void startProcess(){ state=HEATING; server.send(200,"text/plain","OK"); }
+void nextPhase(){ if(state==AWAIT_STARTER) state=FERMENTING; server.send(200,"text/plain","OK"); }
+void stopProcess(){ state=STOPPED; setRelay(false); server.send(200,"text/plain","OK"); }
+
+/* ---------- SETUP ---------- */
+void setup(){
+  Serial.begin(115200);
+  pinMode(RELAY_PIN,OUTPUT);
+
+  sensors.begin();
+
+  WiFi.softAP(ssid,password);
+  Serial.println(WiFi.softAPIP());
+
+  server.on("/",handleRoot);
+  server.on("/data",handleData);
+  server.on("/start",startProcess);
+  server.on("/next",nextPhase);
+  server.on("/stop",stopProcess);
+  server.begin();
+}
+
+/* ---------- LOOP ---------- */
+void loop(){
+  server.handleClient();
+
+  sensors.requestTemperatures();
+  temperature = sensors.getTempCByIndex(0);
+
+  controlProcess();
+}
