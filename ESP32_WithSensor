@@ -9,7 +9,7 @@
 #include <DallasTemperature.h>
 
 /* ---------- WIFI ACCESS POINT ---------- */
-const char* ssid = "1231";
+const char* ssid = "Control"; 
 const char* password = "12345678";
 WebServer server(80);
 
@@ -32,7 +32,7 @@ float scaldTemp = 88.0;
 float fermentTemp = 43.0;
 float hysteresis = 1.0;
 
-/* ---------- HEATING MODEL (FROM TASK 1) ---------- */
+/* ---------- HEATING MODEL ---------- */
 const float mass = 0.58;        // kg
 const float specificHeat = 4186;
 const float heaterPower = 600;  // W
@@ -52,17 +52,15 @@ float timeRemaining(float target){
 
 /* ---------- RELAY CONTROL ---------- */
 void setHeater(bool on){
-  if(millis() - lastSwitch < minSwitchInterval) return;
+  if(millis() - lastSwitch < minSwitchInterval && on != heaterOn) return;
   heaterOn = on;
-  digitalWrite(RELAY_PIN, on);
+  digitalWrite(RELAY_PIN, on ? HIGH : LOW);
   lastSwitch = millis();
 }
 
 /* ---------- PROCESS LOGIC ---------- */
 void processControl(){
-
   switch(state){
-
     case HEATING:
       if(temperature < scaldTemp)
         setHeater(true);
@@ -72,15 +70,14 @@ void processControl(){
       }
       break;
 
-    case FERMENTING:{
-      float low = fermentTemp - hysteresis;
-      float high = fermentTemp + hysteresis;
-
-      if(temperature <= low) setHeater(true);
-      if(temperature >= high) setHeater(false);
+    case FERMENTING:
+      if(temperature <= (fermentTemp - hysteresis)) setHeater(true);
+      if(temperature >= (fermentTemp + hysteresis)) setHeater(false);
       break;
-    }
 
+    case STOPPED:
+    case IDLE:
+    case WAITING_STARTER:
     default:
       setHeater(false);
       break;
@@ -95,40 +92,41 @@ return R"rawliteral(
 <head>
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <style>
-body{font-family:Arial;text-align:center;background:#fafafa;}
-button{width:120px;height:45px;margin:4px;font-size:16px;}
-input{width:80px;font-size:16px;}
+body{font-family:Arial;text-align:center;background:#fafafa;padding:20px;}
+button{width:120px;height:45px;margin:4px;font-size:16px;cursor:pointer;}
+input{width:80px;font-size:16px;padding:5px;}
+.data-box{font-size:1.2em;margin:10px;}
 </style>
 <script>
 function update(){
-fetch('/data').then(r=>r.json()).then(d=>{
-temp.innerHTML=d.temp+" °C";
-state.innerHTML=d.state;
-time.innerHTML=d.time+" s";
-});
+  fetch('/data').then(r=>r.json()).then(d=>{
+    document.getElementById('temp').innerHTML=d.temp+" °C";
+    document.getElementById('state').innerHTML=d.state;
+    document.getElementById('time').innerHTML=d.time+" s";
+  });
 }
 setInterval(update,1000);
 
 function setTemps(){
-fetch('/set?scald='+scald.value+'&ferm='+ferm.value);
+  let s = document.getElementById('scald').value;
+  let f = document.getElementById('ferm').value;
+  fetch('/set?scald='+s+'&ferm='+f);
 }
 </script>
 </head>
 <body>
 <h2>Yogurt Process Controller</h2>
+<div class="data-box">Temperature: <b id="temp">--</b></div>
+<div class="data-box">State: <b id="state">--</b></div>
+<div class="data-box">Time Remaining: <b id="time">--</b></div><br>
 
-Temperature: <b id="temp">--</b><br>
-State: <b id="state">--</b><br>
-Time Remaining: <b id="time">--</b><br><br>
-
-Scald: <input id="scald" type="number" value="88">
+Scald: <input id="scald" type="number" value="88"> 
 Ferment: <input id="ferm" type="number" value="43">
 <button onclick="setTemps()">Apply</button><br><br>
 
-<button onclick="fetch('/start')">Start</button>
-<button onclick="fetch('/next')">Next</button>
-<button onclick="fetch('/stop')">Stop</button>
-
+<button style="background:#d4edda" onclick="fetch('/start')">Start</button>
+<button style="background:#fff3cd" onclick="fetch('/next')">Next</button>
+<button style="background:#f8d7da" onclick="fetch('/stop')">Stop</button>
 </body>
 </html>
 )rawliteral";
@@ -143,21 +141,22 @@ String stateName(){
     case FERMENTING: return "Fermenting";
     case STOPPED: return "Stopped";
   }
-  return "";
+  return "Unknown";
 }
 
 /* ---------- ROUTES ---------- */
 void handleRoot(){ server.send(200,"text/html",webpage()); }
 
 void handleData(){
-  float t = (state==HEATING)?timeRemaining(scaldTemp):timeRemaining(fermentTemp);
+  float target = (state == HEATING) ? scaldTemp : fermentTemp;
+  float t = timeRemaining(target);
   String json="{\"temp\":"+String(temperature,1)+",\"state\":\""+stateName()+"\",\"time\":"+String(t,0)+"}";
   server.send(200,"application/json",json);
 }
 
 void handleStart(){ state=HEATING; server.send(200,"text/plain","OK"); }
 void handleNext(){ if(state==WAITING_STARTER) state=FERMENTING; server.send(200,"text/plain","OK"); }
-void handleStop(){ state=STOPPED; setHeater(false); server.send(200,"text/plain","OK"); }
+void handleStop(){ state=STOPPED; server.send(200,"text/plain","OK"); }
 
 void handleSet(){
   if(server.hasArg("scald")) scaldTemp = server.arg("scald").toFloat();
@@ -170,10 +169,10 @@ void setup(){
   Serial.begin(115200);
   pinMode(RELAY_PIN,OUTPUT);
   digitalWrite(RELAY_PIN,LOW);
-
   sensors.begin();
 
   WiFi.softAP(ssid,password);
+  Serial.print("Access Point IP: ");
   Serial.println(WiFi.softAPIP());
 
   server.on("/",handleRoot);
@@ -182,16 +181,13 @@ void setup(){
   server.on("/next",handleNext);
   server.on("/stop",handleStop);
   server.on("/set",handleSet);
-
   server.begin();
 }
 
 /* ---------- LOOP ---------- */
 void loop(){
   server.handleClient();
-
   sensors.requestTemperatures();
   temperature = sensors.getTempCByIndex(0);
-
   processControl();
 }
